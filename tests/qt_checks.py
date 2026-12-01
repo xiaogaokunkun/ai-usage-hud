@@ -1,5 +1,7 @@
 """Injected offline Qt acceptance checks. Uses only an isolated HUD_QT_CONFIG."""
 from copy import deepcopy
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from PySide6.QtCore import QPointF, QRect, QRectF
 from PySide6.QtGui import QEnterEvent, QMouseEvent
 import hud_geometry as geometry
@@ -249,35 +251,91 @@ def minimum_checks():
             check_window(window, '%s minimum %s' % (window.role, shape))
 
 
+def quota_config_checks():
+    with TemporaryDirectory() as directory:
+        config = Path(directory) / 'config.json'
+        with patch.dict(globals(), CONFIG=config):
+            for value, expected in ((None, 20), (True, 20), ('15', 20), (-5, 0), (125, 100), (16.8, 17)):
+                old = {} if value is None else {'low_quota_threshold': value}
+                config.write_text(json.dumps(old), encoding='utf-8')
+                actual = load_config()['low_quota_threshold']
+                check(f'load {old} with quota threshold {expected}', type(actual) is int and actual == expected, actual)
+
+
 def quota_checks():
+    controller.open_settings()
+    five, weekly = d.quota_warnings['five_hour'], d.quota_warnings['weekly']
+    threshold = controller.settings.low_quota_threshold
+    check('quota threshold control defaults to 20% and allows 0–100%',
+          threshold.value() == 20 and threshold.minimum() == 0 and threshold.maximum() == 100
+          and threshold.suffix() == '%')
     captured = []
     old_save = controller.save
     controller.save = lambda: captured.append(True)
     try:
         sample = {'status': 'ok', 'source': 'test', 'fetched_at': time.time(),
-                  'five_hour': {'used_percent': 75, 'remaining_percent': 25, 'reset_at': time.time() + 600},
+                  'five_hour': {'used_percent': 65, 'remaining_percent': 35, 'reset_at': time.time() + 600},
                   'weekly': {'used_percent': 80, 'remaining_percent': 20, 'reset_at': time.time() + 100000}}
         controller.update_usage(sample); pump()
         texts = {key: label.text() for key, label in d.quota_labels.items()}
-        check('five-hour and weekly show supplied values', '25' in texts['five_hour'] and '20' in texts['weekly'], texts)
-        sample['status'] = 'stale'
-        controller.update_usage(sample); pump()
-        texts = d.quota_updated.text()
-        check('stale quota visibly identified', any(word in texts for word in ('旧', '缓存', '过期', '快照', 'stale')), texts)
+        check('five-hour and weekly show supplied remaining values', '35%' in texts['five_hour'] and '20%' in texts['weekly'], texts)
+        check('35% is above the warning threshold', five.isHidden())
+        check('20% warns at the inclusive boundary', not weekly.isHidden() and '每周' in weekly.text() and '20%' in weekly.text())
+        warning_color = weekly.palette().color(weekly.foregroundRole())
+        check('low quota warning is bold red', weekly.font().bold() and warning_color.red() > max(warning_color.green(), warning_color.blue()))
+
+        critical = dict(sample, five_hour=dict(sample['five_hour'], used_percent=92, remaining_percent=8), weekly=None)
+        controller.update_usage(critical); pump()
+        check('8% warns for five hours while missing weekly quota clears its warning',
+              not five.isHidden() and '五小时' in five.text() and '8%' in five.text() and weekly.isHidden())
+        critical_color = five.palette().color(five.foregroundRole())
+        check('critical quota warning is bold and deeper red', five.font().bold()
+              and critical_color.red() > max(critical_color.green(), critical_color.blue())
+              and critical_color.lightness() < warning_color.lightness())
+
+        boundary = dict(sample['weekly'], used_percent=90, remaining_percent=10)
+        controller.update_usage(dict(sample, weekly=boundary)); pump()
+        check('10% uses the critical warning color', not weekly.isHidden() and '10%' in weekly.text()
+              and weekly.palette().color(weekly.foregroundRole()) == critical_color)
+
+        controller.update_usage(dict(critical, status='stale')); pump()
+        check('stale 8% warning and update status are both marked as expired',
+              not five.isHidden() and '8%' in five.text() and '过期' in five.text() and '过期' in d.quota_updated.text())
         unavailable = {'status': 'unavailable', 'source': None, 'fetched_at': None,
                        'five_hour': None, 'weekly': None}
         controller.update_usage(unavailable); pump()
         check('failed quota refresh retains visibly stale real snapshot',
-              controller.codex_usage.get('five_hour', {}).get('remaining_percent') == 25
+              controller.codex_usage.get('five_hour', {}).get('remaining_percent') == 8
               and '过期' in d.quota_updated.text())
         controller.codex_usage = dict(unavailable)
-        controller.update_usage({'status': 'unavailable', 'source': None, 'fetched_at': None,
-                                 'five_hour': None, 'weekly': None}); pump()
+        controller.update_usage(unavailable); pump()
         texts = {key: label.text() for key, label in d.quota_labels.items()}
         check('missing quotas stay unknown', all('%' not in text and any(word in text for word in ('—', '未知', '暂无', '不可用', '未获取')) for text in texts.values()), texts)
+        check('missing quotas hide both warnings', five.isHidden() and weekly.isHidden())
         check('quota display does not persist fake data', not captured)
     finally:
         controller.save = old_save
+
+    controller.update_usage(dict(critical, weekly=sample['weekly']))
+    threshold.setValue(0); pump()
+    check('setting the threshold to zero immediately hides both warnings', five.isHidden() and weekly.isHidden())
+    controller.update_usage(sample)
+    threshold.setValue(40); pump()
+    check('raising the threshold immediately warns for both windows', not five.isHidden() and not weekly.isHidden())
+
+    restarted = Controller(app)
+    try:
+        restarted.open_settings()
+        restarted.update_usage(sample); pump()
+        check('restart loads the saved 40% threshold into settings and applies it to 35% remaining',
+              restarted.settings.low_quota_threshold.value() == 40
+              and not restarted.details.quota_warnings['five_hour'].isHidden())
+    finally:
+        app.removeEventFilter(restarted)
+        for window in restarted.windows:
+            window.hide()
+            window.deleteLater()
+        restarted.deleteLater()
 
 
 def reset_checks():
@@ -290,6 +348,8 @@ def reset_checks():
     check('reset restores default shape and opacity', h.profile['shape'] == '圆角' and d.profile['shape'] == '圆角' and controller.cfg['transparency'] == 40)
     controller.save()
     stored = json.loads(CONFIG.read_text(encoding='utf-8'))
+    check('reset restores and saves the 20% quota threshold',
+          controller.settings.low_quota_threshold.value() == 20 and stored['low_quota_threshold'] == 20)
     check('reset persists independent window profiles', stored['windows']['rail'] == h.profile and stored['windows']['details'] == d.profile)
 
 
@@ -298,7 +358,8 @@ def run_checks():
         for name, function in [('defaults', basic_checks), ('shapes', shape_checks),
                                ('docking', docking_checks), ('screens', screen_checks), ('automatic hiding', automatic_hide_checks),
                                ('locking', lock_checks), ('settings', settings_checks),
-                               ('minimum sizes', minimum_checks), ('quota', quota_checks), ('reset', reset_checks)]:
+                               ('minimum sizes', minimum_checks), ('quota config', quota_config_checks),
+                               ('quota', quota_checks), ('reset', reset_checks)]:
             group(name, function)
         result['passed'] = not result['errors'] and all(item['pass'] for item in result['checks'])
     except Exception:

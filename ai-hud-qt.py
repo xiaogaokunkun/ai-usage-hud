@@ -15,7 +15,7 @@ def default_profiles():
     return {'rail':{'shape':'圆角','width':68,'height':252,'x':80,'y':350,'dock_edge':None},
             'details':{'shape':'圆角','width':312,'height':360,'x':160,'y':300,'dock_edge':None,'follow':True},
             'settings':{'shape':'圆角','width':370,'height':490,'x':500,'y':300,'dock_edge':None}}
-DEFAULT={'theme':'dark','transparency':40,'pinned':False,'locked':False,'layout':'separate'}
+DEFAULT={'theme':'dark','transparency':40,'pinned':False,'locked':False,'layout':'separate','low_quota_threshold':20}
 def load_config():
     cfg=dict(DEFAULT);cfg['windows']=default_profiles()
     try:
@@ -23,6 +23,9 @@ def load_config():
         if not isinstance(old,dict):return cfg
         if old.get('theme') in ('light','dark'):cfg['theme']=old['theme']
         if isinstance(old.get('transparency'),(int,float)):cfg['transparency']=max(0,min(85,round(old['transparency'])))
+        threshold = old.get('low_quota_threshold')
+        if type(threshold) is int or (type(threshold) is float and math.isfinite(threshold)):
+            cfg['low_quota_threshold'] = round(max(0, min(100, threshold)))
         for key in ('pinned','locked'):
             if isinstance(old.get(key),bool):cfg[key]=old[key]
         if isinstance(old.get('windows'),dict):
@@ -188,10 +191,15 @@ class Details(GlassWindow):
         self.rows={key:SourceRow(key,name,c) for key,name in [('deepseek','DeepSeek'),('mimo','MiMo')]}
         for row in self.rows.values():row.ring.hide();root.addWidget(row)
         self.quota_labels={};self.quota_progress={};self.quota_resets={}
+        self.quota_warnings = {}
         title=QLabel('GPT / Codex 额度');root.addWidget(title)
         for key,name in [('five_hour','五小时'),('weekly','每周')]:
             label=QLabel(name+' · 未获取');label.setWordWrap(True);self.quota_labels[key]=label;root.addWidget(label)
             progress=QProgressBar();progress.setTextVisible(False);progress.setRange(0,100);progress.setFixedHeight(5);self.quota_progress[key]=progress;root.addWidget(progress)
+            warning = QLabel()
+            warning.setWordWrap(True)
+            self.quota_warnings[key] = warning
+            root.addWidget(warning)
             reset=QLabel('重置时间：未获取');reset.setWordWrap(True);self.quota_resets[key]=reset;root.addWidget(reset)
         self.quota_updated=QLabel('额度等待刷新');self.quota_updated.setWordWrap(True);root.addWidget(self.quota_updated)
         self.clock=QLabel();self.cost=QLabel();self.updated=QLabel()
@@ -206,11 +214,27 @@ class Details(GlassWindow):
         self.cost.setText('今日费用（估算）$%.3f'%sum(data['usage_cost'].values()))
         stamp=data.get('updated_at');self.updated.setText('余额更新 '+time.strftime('%H:%M:%S',time.localtime(stamp)) if stamp else '余额等待刷新')
         usage=self.controller.codex_usage;now=time.time()
+        stamp = usage.get('fetched_at')
+        stale = usage.get('status') != 'ok' or not stamp or now - stamp > 600
+        threshold = self.controller.cfg['low_quota_threshold']
         for key,name in [('five_hour','五小时'),('weekly','每周')]:
             window=usage.get(key);progress=self.quota_progress[key]
+            warning = self.quota_warnings[key]
+            remaining = window['remaining_percent'] if window else None
+            if threshold > 0 and remaining is not None and remaining <= threshold:
+                if stale:
+                    warning.setText(f'{name}额度记录已过期：上次剩余 {remaining:.0f}%')
+                else:
+                    warning.setText(f'{name}额度不足：仅剩 {remaining:.0f}%')
+                color, background = ('#861523', '#ffcdd2') if remaining <= 10 else ('#b42318', '#fff1f0')
+                warning.setStyleSheet(f'color: {color}; background-color: {background}; font-weight: bold;')
+                warning.show()
+            else:
+                warning.clear()
+                warning.hide()
             if not window:
                 self.quota_labels[key].setText(name+' · 未获取');self.quota_resets[key].setText('重置时间：未获取');progress.setValue(0);progress.setEnabled(False);continue
-            used=window['used_percent'];remaining=window['remaining_percent'];progress.setEnabled(True);progress.setValue(round(used))
+            used=window['used_percent'];progress.setEnabled(True);progress.setValue(round(used))
             self.quota_labels[key].setText('%s · 已用 %.0f%% / 剩余 %.0f%%'%(name,used,remaining))
             reset=window.get('reset_at')
             if reset:
@@ -218,7 +242,6 @@ class Details(GlassWindow):
                 countdown=('还剩%d天%d小时'%(seconds//86400,(seconds%86400)//3600)) if seconds>=86400 else ('还剩%d小时%d分'%(seconds//3600,(seconds%3600)//60)) if seconds>0 else '等待刷新重置状态'
                 self.quota_resets[key].setText('重置 '+time.strftime('%m-%d %H:%M',time.localtime(reset))+' · '+countdown)
             else:self.quota_resets[key].setText('重置时间：未获取')
-        stamp=usage.get('fetched_at');stale=usage.get('status')!='ok' or not stamp or now-stamp>600
         self.quota_updated.setText(('额度数据已过期 · ' if stale and any(usage.get(k) for k in ('five_hour','weekly')) else '额度未获取 · ' if not any(usage.get(k) for k in ('five_hour','weekly')) else '额度更新 ')+(time.strftime('%H:%M:%S',time.localtime(stamp)) if stamp else '等待刷新'))
         self.quota_updated.setToolTip(usage.get('error') or ('Codex 官方额度接口' if usage.get('source')=='codex_app_server' else '本机历史额度记录'))
     def position_next_to(self,rail):
@@ -304,13 +327,24 @@ class Settings(GlassWindow):
         root=QVBoxLayout(self.content);root.setContentsMargins(8,8,8,28);root.setSpacing(10)
         bar=QHBoxLayout();bar.addWidget(QLabel('外观设置'));bar.addStretch();bar.addWidget(c.theme_button(self.content));close=QToolButton();close.setText('×');close.clicked.connect(self.hide);bar.addWidget(close);root.addLayout(bar)
         self.opacity_label=QLabel();root.addWidget(self.opacity_label);self.opacity=QSlider(Qt.Orientation.Horizontal);self.opacity.setRange(0,85);self.opacity.setValue(c.cfg['transparency']);self.opacity.valueChanged.connect(self.opacity_changed);root.addWidget(self.opacity)
+        quota_row = QHBoxLayout()
+        quota_label = QLabel('Codex 低额度提醒（0% 关闭）')
+        self.low_quota_threshold = QSpinBox()
+        self.low_quota_threshold.setRange(0, 100)
+        self.low_quota_threshold.setSuffix('%')
+        self.low_quota_threshold.setValue(c.cfg['low_quota_threshold'])
+        self.low_quota_threshold.valueChanged.connect(c.set_low_quota_threshold)
+        quota_label.setBuddy(self.low_quota_threshold)
+        quota_row.addWidget(quota_label)
+        quota_row.addWidget(self.low_quota_threshold)
+        root.addLayout(quota_row)
         self.target=QComboBox();self.target.addItems(['主挂件','详情窗']);root.addWidget(self.target)
         self.shape=QComboBox();self.shape.addItems(SHAPES);root.addWidget(self.shape)
         sizes=QHBoxLayout();sizes.addWidget(QLabel('宽'));self.width_input=QSpinBox();self.width_input.setRange(52,1600);sizes.addWidget(self.width_input)
         sizes.addWidget(QLabel('高'));self.height_input=QSpinBox();self.height_input.setRange(100,1400);sizes.addWidget(self.height_input);root.addLayout(sizes)
         self.lock_checkbox=QCheckBox('锁定位置和大小');self.lock_checkbox.setChecked(c.cfg['locked']);self.lock_checkbox.toggled.connect(c.set_locked);root.addWidget(self.lock_checkbox)
         self.reset_button=QToolButton();self.reset_button.setText('恢复默认布局');self.reset_button.clicked.connect(c.reset_defaults);root.addWidget(self.reset_button)
-        hint=QLabel('拖白弧调整大小；小窗口可滚动查看详情。\n拖出屏幕自动贴边半隐藏，悬停滑出。\nGPT 只显示真实额度与重置时间，不提醒。');hint.setWordWrap(True);root.addWidget(hint);root.addStretch()
+        hint=QLabel('拖白弧调整大小；小窗口可滚动查看详情。\n拖出屏幕自动贴边半隐藏，悬停滑出。');hint.setWordWrap(True);root.addWidget(hint);root.addStretch()
         self._syncing=False;self.target.currentIndexChanged.connect(self.sync_controls);self.shape.currentTextChanged.connect(self.shape_changed)
         self.width_input.valueChanged.connect(lambda value:self.size_changed('width',value));self.height_input.valueChanged.connect(lambda value:self.size_changed('height',value))
         self.sync_controls();self.opacity_label.setText('背景透明度：%d%%'%c.cfg['transparency']);self.apply_profile()
@@ -410,8 +444,16 @@ class Controller(QObject):
         for w in self.windows:w.update_shape()
         if self.settings and self.settings.lock_checkbox.isChecked()!=bool(checked):self.settings.lock_checkbox.setChecked(bool(checked))
         self.save()
+    def set_low_quota_threshold(self, value):
+        if value == self.cfg['low_quota_threshold']:
+            return
+        self.cfg['low_quota_threshold'] = value
+        if self.settings:
+            self.settings.low_quota_threshold.setValue(value)
+        self.details.refresh_labels()
+        self.save()
     def reset_defaults(self):
-        self.cfg.update(theme='dark',transparency=40,pinned=False,locked=False)
+        self.cfg.update(DEFAULT)
         defaults=default_profiles()
         for w in self.windows:
             w.dock.animation.stop();w.dock.timer.stop();w.dock.dock_edge=None;w.dock.hidden=False
@@ -419,6 +461,8 @@ class Controller(QObject):
         self.details.hide()
         if self.settings:
             self.settings.opacity.setValue(40);self.settings.lock_checkbox.setChecked(False);self.settings.sync_controls()
+            self.settings.low_quota_threshold.setValue(self.cfg['low_quota_threshold'])
+        self.details.refresh_labels()
         self.save()
     def open_settings(self):
         if self.settings is None:self.settings=Settings(self)
